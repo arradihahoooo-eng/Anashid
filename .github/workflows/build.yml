@@ -1,0 +1,218 @@
+name: Smart Flutter Android Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnose-and-build:
+    name: Diagnose, Analyze & Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Flutter project
+        id: project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "Searching for pubspec.yaml..."
+          if [[ -f "pubspec.yaml" ]]; then
+            PROJECT_DIR="."
+          else
+            mapfile -t PROJECTS < <(
+              find . -name pubspec.yaml \
+                -not -path "*/.dart_tool/*" \
+                -not -path "*/build/*" \
+                -not -path "*/.pub-cache/*" \
+                -print | sort
+            )
+            if [[ ${#PROJECTS[@]} -eq 0 ]]; then
+              echo "::error title=Flutter project not found::No pubspec.yaml was found. Upload the Flutter project, not only its lib folder."
+              exit 1
+            fi
+            if [[ ${#PROJECTS[@]} -gt 1 ]]; then
+              echo "::warning title=Multiple Flutter projects::Found multiple pubspec.yaml files. Using the first one: ${PROJECTS[0]}"
+            fi
+            PROJECT_DIR="$(dirname "${PROJECTS[0]}")"
+          fi
+          echo "Project directory: ${PROJECT_DIR}"
+          echo "project_dir=${PROJECT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+          cache-dependency-path: ${{ steps.project.outputs.project_dir }}/pubspec.lock
+
+      - name: Print toolchain diagnostics
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          echo "===== Environment ====="
+          flutter --version
+          dart --version
+          java -version
+          echo "===== Project files ====="
+          ls -la
+          echo "===== Android Gradle files ====="
+          find android -maxdepth 3 -type f \
+            \( -name "gradle-wrapper.properties" -o -name "build.gradle" -o -name "build.gradle.kts" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) \
+            -print 2>/dev/null || true
+
+      - name: Validate project structure
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          [[ -s pubspec.yaml ]] || { echo "::error::pubspec.yaml is missing or empty."; exit 1; }
+          [[ -d lib ]] || { echo "::error::lib/ directory is missing."; exit 1; }
+          [[ -f lib/main.dart ]] || echo "::warning::lib/main.dart was not found. Confirm the app entry point."
+          [[ -d android ]] || { echo "::error::android/ directory is missing. This workflow builds Android APKs."; exit 1; }
+          if [[ ! -f android/gradlew ]]; then
+            echo "::error title=Gradle wrapper missing::android/gradlew is missing. Restore the Gradle wrapper files to the repository."
+            exit 1
+          fi
+          chmod +x android/gradlew
+          if grep -Eq 'sdk: *[<>=]* *[0-9]+\.[0-9]+' pubspec.yaml; then
+            echo "Dart SDK constraint found in pubspec.yaml."
+          else
+            echo "::warning::Could not detect a conventional Dart SDK constraint. Flutter may still resolve the project."
+          fi
+
+      - name: Restore dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          echo "Running flutter pub get..."
+          flutter pub get --verbose 2>&1 | tee "$RUNNER_TEMP/pub-get.log"
+
+      - name: Check dependency resolution
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          flutter pub deps --style=compact
+          if [[ -f pubspec.lock ]]; then
+            echo "Dependency lockfile is present."
+          else
+            echo "::warning::pubspec.lock was not generated. Consider committing it for reproducible builds."
+          fi
+
+      - name: Analyze Dart code
+        id: analyze
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          flutter analyze --no-pub 2>&1 | tee "$RUNNER_TEMP/flutter-analyze.log"
+
+      - name: Check formatting
+        id: format
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          dart format --output=none --set-exit-if-changed lib test 2>&1 | tee "$RUNNER_TEMP/dart-format.log"
+
+      - name: Build release APK
+        id: build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          echo "Building release APK..."
+          flutter build apk --release --no-pub --verbose 2>&1 | tee "$RUNNER_TEMP/flutter-build.log"
+
+      - name: Verify APK output
+        id: apk
+        if: success()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
+          if [[ ! -s "$APK" ]]; then
+            echo "::error title=APK missing::Build completed but app-release.apk was not found at the expected path."
+            find "$PROJECT_DIR/build" -type f -name "*.apk" -print 2>/dev/null || true
+            exit 1
+          fi
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-apk
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Collect diagnostic logs
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/build-diagnostics"
+          for f in pub-get flutter-analyze dart-format flutter-build; do
+            [[ -f "$RUNNER_TEMP/$f.log" ]] && cp "$RUNNER_TEMP/$f.log" "$RUNNER_TEMP/build-diagnostics/"
+          done
+          {
+            echo "Project directory: ${PROJECT_DIR:-not detected}"
+            echo "Commit: ${GITHUB_SHA:-unknown}"
+            echo "Workflow: ${GITHUB_WORKFLOW:-unknown}"
+            echo "Analyze outcome: ${{ steps.analyze.outcome }}"
+            echo "Format outcome: ${{ steps.format.outcome }}"
+            echo "Build outcome: ${{ steps.build.outcome }}"
+          } > "$RUNNER_TEMP/build-diagnostics/summary.txt"
+
+      - name: Upload diagnostic logs (including failed builds)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-${{ github.run_number }}
+          path: ${{ runner.temp }}/build-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Final quality gate
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ steps.build.outcome }}" != "success" ]]; then
+            echo "::error title=Build failed::The APK could not be built. Download the build-diagnostics artifact and inspect flutter-build.log."
+            exit 1
+          fi
+          if [[ "${{ steps.analyze.outcome }}" != "success" ]]; then
+            echo "::warning title=Static analysis issues::The APK was built, but flutter analyze reported issues. Review flutter-analyze.log."
+          fi
+          if [[ "${{ steps.format.outcome }}" != "success" ]]; then
+            echo "::warning title=Formatting issues::The APK was built, but Dart formatting changes are recommended. Review dart-format.log."
+          fi
+          echo "APK build completed. Review warnings before publishing."
