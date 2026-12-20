@@ -33,7 +33,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unzip
 
-      - name: Extract project ZIP
+      - name: Extract project ZIP or use repository files
         run: |
           set -euo pipefail
           ROOT="$RUNNER_TEMP/flutter-project"
@@ -47,26 +47,25 @@ jobs:
             find "$GITHUB_WORKSPACE" \
               -maxdepth 4 \
               -type f \
-              -iname "*.zip" \
-              ! -path "*/.git/*" \
+              -iname '*.zip' \
+              ! -path '*/.git/*' \
               -print0
           )
 
           if [[ -n "$ZIP_FILE" ]]; then
-            echo "Using archive: $ZIP_FILE"
+            echo "Using project archive: $ZIP_FILE"
             unzip -t "$ZIP_FILE"
             unzip -oq "$ZIP_FILE" -d "$ROOT"
           else
-            echo "No ZIP archive found; using checked-out repository."
+            echo "No ZIP found; using checked-out repository files."
             cp -a "$GITHUB_WORKSPACE/." "$ROOT/"
             rm -rf "$ROOT/.git"
           fi
 
-          echo "Extracted top-level contents:"
-          ls -la "$ROOT"
+          echo "Extracted files (first 200):"
+          find "$ROOT" -maxdepth 5 -type f -print | head -n 200
 
       - name: Locate Flutter project
-        id: locate
         run: |
           set -euo pipefail
           ROOT="$RUNNER_TEMP/flutter-project"
@@ -78,28 +77,27 @@ jobs:
           done < <(
             find "$ROOT" \
               -type f \
-              -name "pubspec.yaml" \
-              ! -path "*/.dart_tool/*" \
-              ! -path "*/build/*" \
+              -name 'pubspec.yaml' \
+              ! -path '*/.dart_tool/*' \
+              ! -path '*/build/*' \
               -print0
           )
 
           if [[ -z "$PUBSPEC" ]]; then
-            echo "::error::pubspec.yaml was not found in the extracted ZIP/repository."
-            find "$ROOT" -maxdepth 6 -print | head -n 300
+            echo '::error::pubspec.yaml was not found.'
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$PUBSPEC")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Flutter project detected at: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
+          echo "Flutter project: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/lib/main.dart"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
           cache: gradle
 
       - name: Set up Flutter
@@ -114,44 +112,41 @@ jobs:
           dart --version
           java -version
 
-      # The uploaded ZIP contains lib/ and pubspec.yaml but no android/ folder.
-      # Generate the missing native Android platform using the installed Flutter SDK.
       - name: Generate missing Android platform
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
 
           if [[ ! -d android ]]; then
-            echo "android/ is missing. Generating Android platform files..."
+            echo 'android/ is missing; generating Android platform files.'
             flutter create \
               --platforms=android \
               --org com.maherzain \
               --project-name maher_zain_vocals_only \
               .
           else
-            echo "Existing android/ directory found."
+            echo 'Existing android/ directory found.'
           fi
 
           if [[ ! -f android/gradlew ]]; then
-            echo "::error::Flutter did not generate android/gradlew."
-            find android -maxdepth 4 -type f -print || true
+            echo '::error::Android Gradle wrapper was not generated.'
+            find . -maxdepth 4 -type f -print | sort | head -n 300
             exit 1
           fi
 
           chmod +x android/gradlew
-          echo "Android platform is ready."
+          echo 'Generated Android files:'
+          find android -maxdepth 3 -type f -print | sort
 
-      - name: Validate Flutter project
+      - name: Validate project structure
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-
           test -f pubspec.yaml
           test -f lib/main.dart
-          test -d android
           test -f android/gradlew
-
-          echo "Project validation passed."
+          test -f android/app/build.gradle || test -f android/app/build.gradle.kts
+          echo 'Project structure validation passed.'
 
       - name: Get Flutter dependencies
         run: |
@@ -174,54 +169,65 @@ jobs:
       - name: Build release APK
         id: build
         run: |
+          set -uo pipefail
           cd "$PROJECT_DIR"
-          mkdir -p "$RUNNER_TEMP"
+          BUILD_DIR="$RUNNER_TEMP/flutter-build"
+          LOG_FILE="$RUNNER_TEMP/flutter-build.log"
+          rm -rf "$BUILD_DIR"
+          mkdir -p "$BUILD_DIR"
 
+          echo "Using explicit Flutter build directory: $BUILD_DIR"
           set +e
-          flutter build apk --release --verbose \
-            2>&1 | tee "$RUNNER_TEMP/flutter-build.log"
+          flutter build apk --release --build-dir="$BUILD_DIR" --verbose 2>&1 | tee "$LOG_FILE"
           BUILD_STATUS=${PIPESTATUS[0]}
           set -e
 
           echo "BUILD_STATUS=$BUILD_STATUS" >> "$GITHUB_ENV"
+          echo "Flutter build exit code: $BUILD_STATUS"
 
           if [[ "$BUILD_STATUS" -ne 0 ]]; then
-            echo "::error::Flutter APK build failed. See flutter-build.log in build-diagnostics."
+            echo '::error::Flutter APK build failed. Download build-diagnostics.'
             exit "$BUILD_STATUS"
           fi
 
-          echo "Flutter build command completed successfully."
+          echo 'Flutter build command returned success.'
+          echo 'Build output directories:'
+          find "$BUILD_DIR" -maxdepth 7 -type d -print || true
+          echo 'APK files in build output:'
+          find "$BUILD_DIR" -type f -name '*.apk' -print || true
 
       - name: Find and stage APK
         if: always() && env.BUILD_STATUS == '0'
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/apk-output"
-
+          OUT="$RUNNER_TEMP/apk-output"
+          mkdir -p "$OUT"
           APK=""
-          while IFS= read -r -d '' file; do
-            APK="$file"
-            break
-          done < <(
-            find "$PROJECT_DIR" \
-              -type f \
-              -name "*.apk" \
-              -path "*/build/*" \
-              -print0
-          )
+
+          for SEARCH_ROOT in "$RUNNER_TEMP/flutter-build" "$PROJECT_DIR"; do
+            if [[ -d "$SEARCH_ROOT" ]]; then
+              while IFS= read -r -d '' file; do
+                APK="$file"
+                break
+              done < <(find "$SEARCH_ROOT" -type f -name '*.apk' -print0)
+            fi
+            [[ -n "$APK" ]] && break
+          done
 
           if [[ -z "$APK" ]]; then
-            echo "::error::Build reported success, but no APK file was found."
-            echo "Build directories:"
-            find "$PROJECT_DIR" -type d -name build -print || true
-            echo "APK files:"
-            find "$PROJECT_DIR" -type f -name "*.apk" -print || true
+            echo '::error::Build returned exit code 0, but no APK was found.'
+            echo 'Flutter build directory:'
+            find "$RUNNER_TEMP/flutter-build" -maxdepth 8 -print 2>/dev/null || true
+            echo 'Project APK search:'
+            find "$PROJECT_DIR" -type f -name '*.apk' -print 2>/dev/null || true
+            echo 'Last 200 lines of Flutter build log:'
+            tail -n 200 "$RUNNER_TEMP/flutter-build.log" 2>/dev/null || true
             exit 1
           fi
 
-          cp "$APK" "$RUNNER_TEMP/apk-output/MaherZain-Release.apk"
-          echo "APK staged successfully:"
-          ls -lh "$RUNNER_TEMP/apk-output/"
+          cp "$APK" "$OUT/MaherZain-Release.apk"
+          echo "APK staged from: $APK"
+          ls -lh "$OUT/MaherZain-Release.apk"
 
       - name: Upload Android APK
         if: success()
@@ -235,39 +241,38 @@ jobs:
       - name: Collect build diagnostics
         if: always()
         run: |
-          mkdir -p "$RUNNER_TEMP/build-diagnostics"
+          set +e
+          DIAG="$RUNNER_TEMP/build-diagnostics"
+          mkdir -p "$DIAG"
 
-          if [[ -f "$RUNNER_TEMP/flutter-build.log" ]]; then
-            cp "$RUNNER_TEMP/flutter-build.log" \
-              "$RUNNER_TEMP/build-diagnostics/flutter-build.log"
-          fi
+          [[ -f "$RUNNER_TEMP/flutter-build.log" ]] && cp "$RUNNER_TEMP/flutter-build.log" "$DIAG/flutter-build.log"
 
           {
             echo "Project directory: ${PROJECT_DIR:-not detected}"
             echo "Commit: $GITHUB_SHA"
             echo "Workflow: $GITHUB_WORKFLOW"
             echo "Build status: ${BUILD_STATUS:-not started}"
-            echo ""
-            echo "Flutter version:"
-            flutter --version 2>&1 || true
-            echo ""
-            echo "Java version:"
-            java -version 2>&1 || true
-            echo ""
-            echo "Android directory:"
-            if [[ -n "${PROJECT_DIR:-}" && -d "$PROJECT_DIR/android" ]]; then
-              find "$PROJECT_DIR/android" -maxdepth 3 -type f -print
-            else
-              echo "android/ directory not found"
-            fi
-            echo ""
-            echo "APK files:"
+            echo
+            echo 'Flutter version:'
+            flutter --version 2>&1
+            echo
+            echo 'Java version:'
+            java -version 2>&1
+            echo
+            echo 'Project files:'
             if [[ -n "${PROJECT_DIR:-}" && -d "$PROJECT_DIR" ]]; then
-              find "$PROJECT_DIR" -type f -name "*.apk" -print || true
+              find "$PROJECT_DIR" -maxdepth 4 -type f -print | sort | head -n 500
             fi
-          } > "$RUNNER_TEMP/build-diagnostics/summary.txt"
+            echo
+            echo 'Flutter build directory:'
+            find "$RUNNER_TEMP/flutter-build" -maxdepth 8 -print 2>/dev/null
+            echo
+            echo 'APK files under runner temp:'
+            find "$RUNNER_TEMP" -type f -name '*.apk' -print 2>/dev/null
+          } > "$DIAG/summary.txt" 2>&1
 
-          echo "Diagnostics collected."
+          flutter doctor -v > "$DIAG/flutter-doctor.txt" 2>&1
+          echo 'Diagnostics collected.'
 
       - name: Upload build diagnostics
         if: always()
