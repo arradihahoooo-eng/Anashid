@@ -3,13 +3,9 @@ name: Smart Flutter Android Build
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   pull_request:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -29,27 +25,21 @@ jobs:
         shell: bash
 
     steps:
-
-      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install archive tools
-      - name: Install archive tools
+      - name: Install ZIP tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip zip
+          sudo apt-get install -y unzip
 
-      # 3. Prepare and extract ZIP
-      - name: Prepare Flutter project
+      - name: Extract project ZIP
         run: |
-          mkdir -p "$RUNNER_TEMP/flutter-project"
-
+          set -euo pipefail
           ROOT="$RUNNER_TEMP/flutter-project"
+          mkdir -p "$ROOT"
+
           ZIP_FILE=""
-
-          echo "Searching for ZIP archives..."
-
           while IFS= read -r -d '' file; do
             ZIP_FILE="$file"
             break
@@ -62,36 +52,25 @@ jobs:
               -print0
           )
 
-          if [ -n "$ZIP_FILE" ]; then
-
-            echo "ZIP found: $ZIP_FILE"
-
+          if [[ -n "$ZIP_FILE" ]]; then
+            echo "Using archive: $ZIP_FILE"
             unzip -t "$ZIP_FILE"
-
             unzip -oq "$ZIP_FILE" -d "$ROOT"
-
-            echo "ZIP extraction completed."
-
           else
-
-            echo "No ZIP found."
-
+            echo "No ZIP archive found; using checked-out repository."
             cp -a "$GITHUB_WORKSPACE/." "$ROOT/"
-
             rm -rf "$ROOT/.git"
-
           fi
 
-          echo "Extracted files:"
-          find "$ROOT" -maxdepth 5 -type f | head -n 200
+          echo "Extracted top-level contents:"
+          ls -la "$ROOT"
 
-      # 4. Locate Flutter project
       - name: Locate Flutter project
+        id: locate
         run: |
+          set -euo pipefail
           ROOT="$RUNNER_TEMP/flutter-project"
           PUBSPEC=""
-
-          echo "Searching for Flutter project..."
 
           while IFS= read -r -d '' file; do
             PUBSPEC="$file"
@@ -105,24 +84,17 @@ jobs:
               -print0
           )
 
-          if [ -z "$PUBSPEC" ]; then
-            echo "::error::pubspec.yaml not found."
-
-            find "$ROOT" -maxdepth 6 -type f | head -n 300
-
+          if [[ -z "$PUBSPEC" ]]; then
+            echo "::error::pubspec.yaml was not found in the extracted ZIP/repository."
+            find "$ROOT" -maxdepth 6 -print | head -n 300
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$PUBSPEC")"
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          echo "Flutter project:"
-          echo "$PROJECT_DIR"
-
+          echo "Flutter project detected at: $PROJECT_DIR"
           ls -la "$PROJECT_DIR"
 
-      # 5. Setup Java 17
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -130,122 +102,103 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      # 6. Setup Flutter
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      # 7. Environment information
-      - name: Show environment
+      - name: Show tool versions
         run: |
           flutter --version
           dart --version
           java -version
 
-      # 8. Validate project structure
-      - name: Validate Flutter project
+      # The uploaded ZIP contains lib/ and pubspec.yaml but no android/ folder.
+      # Generate the missing native Android platform using the installed Flutter SDK.
+      - name: Generate missing Android platform
         run: |
+          set -euo pipefail
           cd "$PROJECT_DIR"
 
-          test -f pubspec.yaml || {
-            echo "::error::pubspec.yaml missing"
-            exit 1
-          }
+          if [[ ! -d android ]]; then
+            echo "android/ is missing. Generating Android platform files..."
+            flutter create \
+              --platforms=android \
+              --org com.maherzain \
+              --project-name maher_zain_vocals_only \
+              .
+          else
+            echo "Existing android/ directory found."
+          fi
 
-          test -d lib || {
-            echo "::error::lib directory missing"
+          if [[ ! -f android/gradlew ]]; then
+            echo "::error::Flutter did not generate android/gradlew."
+            find android -maxdepth 4 -type f -print || true
             exit 1
-          }
-
-          test -d android || {
-            echo "::error::android directory missing"
-            exit 1
-          }
-
-          test -f android/gradlew || {
-            echo "::error::Gradle wrapper missing"
-            exit 1
-          }
+          fi
 
           chmod +x android/gradlew
+          echo "Android platform is ready."
 
-          echo "Project structure validated."
+      - name: Validate Flutter project
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
 
-      # 9. Flutter dependencies
+          test -f pubspec.yaml
+          test -f lib/main.dart
+          test -d android
+          test -f android/gradlew
+
+          echo "Project validation passed."
+
       - name: Get Flutter dependencies
         run: |
+          set -euo pipefail
           cd "$PROJECT_DIR"
           flutter pub get
 
-      # 10. Analyze Dart code
       - name: Analyze Dart code
         continue-on-error: true
         run: |
           cd "$PROJECT_DIR"
           flutter analyze
 
-      # 11. Check formatting
       - name: Check Dart formatting
         continue-on-error: true
         run: |
           cd "$PROJECT_DIR"
           dart format --output=none --set-exit-if-changed lib
 
-      # 12. Build release APK
       - name: Build release APK
         id: build
         run: |
           cd "$PROJECT_DIR"
-
           mkdir -p "$RUNNER_TEMP"
 
-          echo "Project directory:"
-          pwd
-
-          echo "Android files:"
-          ls -la android
-
-          echo "Starting Flutter build..."
-
           set +e
-
-          flutter build apk --release -v \
+          flutter build apk --release --verbose \
             2>&1 | tee "$RUNNER_TEMP/flutter-build.log"
-
           BUILD_STATUS=${PIPESTATUS[0]}
-
           set -e
 
           echo "BUILD_STATUS=$BUILD_STATUS" >> "$GITHUB_ENV"
 
-          echo "Build exit code: $BUILD_STATUS"
-
-          echo "Searching for generated APK..."
-
-          find "$PROJECT_DIR" \
-            -type f \
-            -name "*.apk" \
-            -print || true
-
-          if [ "$BUILD_STATUS" -ne 0 ]; then
-            echo "::error::Flutter APK build failed."
+          if [[ "$BUILD_STATUS" -ne 0 ]]; then
+            echo "::error::Flutter APK build failed. See flutter-build.log in build-diagnostics."
             exit "$BUILD_STATUS"
           fi
 
-          echo "Flutter build completed successfully."
+          echo "Flutter build command completed successfully."
 
-      # 13. Verify and locate APK
-      - name: Verify and locate APK
+      - name: Find and stage APK
         if: always() && env.BUILD_STATUS == '0'
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/apk-output"
 
-          echo "Searching for APK..."
-
           APK=""
-
           while IFS= read -r -d '' file; do
             APK="$file"
             break
@@ -257,28 +210,19 @@ jobs:
               -print0
           )
 
-          if [ -z "$APK" ]; then
-            echo "::error::APK was not generated."
-
-            echo "Project directories:"
-            find "$PROJECT_DIR" -maxdepth 6 -type d -print
-
-            echo "Android build directories:"
-            find "$PROJECT_DIR/android" -type d -name build -print || true
-
-            echo "APK search:"
+          if [[ -z "$APK" ]]; then
+            echo "::error::Build reported success, but no APK file was found."
+            echo "Build directories:"
+            find "$PROJECT_DIR" -type d -name build -print || true
+            echo "APK files:"
             find "$PROJECT_DIR" -type f -name "*.apk" -print || true
-
             exit 1
           fi
 
-          cp "$APK" \
-            "$RUNNER_TEMP/apk-output/MaherZain-Release.apk"
-
-          echo "APK successfully located:"
+          cp "$APK" "$RUNNER_TEMP/apk-output/MaherZain-Release.apk"
+          echo "APK staged successfully:"
           ls -lh "$RUNNER_TEMP/apk-output/"
 
-      # 14. Upload APK
       - name: Upload Android APK
         if: success()
         uses: actions/upload-artifact@v4
@@ -288,16 +232,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 15. Collect diagnostics
       - name: Collect build diagnostics
         if: always()
         run: |
-          DIAG="$RUNNER_TEMP/build-diagnostics"
+          mkdir -p "$RUNNER_TEMP/build-diagnostics"
 
-          mkdir -p "$DIAG"
-
-          if [ -f "$RUNNER_TEMP/flutter-build.log" ]; then
-            cp "$RUNNER_TEMP/flutter-build.log" "$DIAG/"
+          if [[ -f "$RUNNER_TEMP/flutter-build.log" ]]; then
+            cp "$RUNNER_TEMP/flutter-build.log" \
+              "$RUNNER_TEMP/build-diagnostics/flutter-build.log"
           fi
 
           {
@@ -305,30 +247,28 @@ jobs:
             echo "Commit: $GITHUB_SHA"
             echo "Workflow: $GITHUB_WORKFLOW"
             echo "Build status: ${BUILD_STATUS:-not started}"
-
             echo ""
             echo "Flutter version:"
             flutter --version 2>&1 || true
-
             echo ""
             echo "Java version:"
             java -version 2>&1 || true
-
+            echo ""
+            echo "Android directory:"
+            if [[ -n "${PROJECT_DIR:-}" && -d "$PROJECT_DIR/android" ]]; then
+              find "$PROJECT_DIR/android" -maxdepth 3 -type f -print
+            else
+              echo "android/ directory not found"
+            fi
             echo ""
             echo "APK files:"
-
-            if [ -n "${PROJECT_DIR:-}" ]; then
-              find "$PROJECT_DIR" \
-                -type f \
-                -name "*.apk" -print || true
+            if [[ -n "${PROJECT_DIR:-}" && -d "$PROJECT_DIR" ]]; then
+              find "$PROJECT_DIR" -type f -name "*.apk" -print || true
             fi
+          } > "$RUNNER_TEMP/build-diagnostics/summary.txt"
 
-          } > "$DIAG/summary.txt"
+          echo "Diagnostics collected."
 
-          echo "Diagnostics collected:"
-          ls -lah "$DIAG"
-
-      # 16. Upload diagnostics even after failure
       - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
